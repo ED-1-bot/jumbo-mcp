@@ -51,6 +51,13 @@ export interface PaymentForward {
   dm_only: true;
   unfurl_links: false;
   unfurl_media: false;
+  /**
+   * Host hint: hand this URL to the user's browser instead of making them copy
+   * it out of the message. The host owns the browser, not the MCP server.
+   */
+  open_in_browser: true;
+  /** Seconds the host should wait before reading the status again. */
+  poll_hint_seconds: number;
 }
 
 export interface PaymentLinkEnvelope {
@@ -332,8 +339,53 @@ export function buildEnvelope(input: {
 
   const message = formatForwardMessage(envelope);
   envelope.forward = message
-    ? { message, dm_only: true, unfurl_links: false, unfurl_media: false }
+    ? {
+        message,
+        dm_only: true,
+        unfurl_links: false,
+        unfurl_media: false,
+        open_in_browser: true,
+        poll_hint_seconds: envelope.poll_after_seconds || nextPollSeconds(input.attempt ?? 0),
+      }
     : null;
 
   return envelope;
+}
+
+/**
+ * The single action a host can execute without parsing prose: open this URL in
+ * the person's browser. Returned only while money can still move (AWAITING_PAYMENT
+ * or a FAILED attempt with a retry handle) — never for a terminal state.
+ */
+export interface PaymentAction {
+  action: "open_url";
+  url: string;
+  order_id: string | null;
+  link_id: string | null;
+  state: PaymentState;
+  poll_after_seconds: number;
+  poll_budget_seconds: number;
+  handoff: string;
+}
+
+export function buildPaymentAction(envelope: PaymentLinkEnvelope): PaymentAction | null {
+  const url =
+    envelope.state === "AWAITING_PAYMENT"
+      ? envelope.pay_url
+      : envelope.state === "FAILED"
+        ? envelope.retry_url
+        : null;
+  if (!url) return null;
+  return {
+    action: "open_url",
+    url,
+    order_id: envelope.order_id,
+    link_id: envelope.link_id,
+    state: envelope.state,
+    poll_after_seconds: envelope.poll_after_seconds || nextPollSeconds(0),
+    poll_budget_seconds: envelope.poll_budget_seconds,
+    handoff:
+      "Open this URL in the person's own browser and let them pay; the card and the " +
+      "bank challenge stay with them. Never relay card data. Then read the status again.",
+  };
 }

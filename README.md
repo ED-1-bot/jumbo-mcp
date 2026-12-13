@@ -210,6 +210,8 @@ family Auth0 has already invalidated.
 | `jumbo_get_stamps` | Digital stamps, active saving (spaar) campaigns, buying-stamps balance. | None |
 | `jumbo_get_payment_link` | Pay-by-link hand-off for an unpaid order: state, amount, pay URL, retry URL and a ready-to-send message. | `order_id`, `link_id`, `attempt` (all optional; one of the first two required) |
 | `jumbo_payment_status` | Reconcile whether the payment settled: `AWAITING_PAYMENT` / `PROCESSING` / `PAID` / `FAILED` / `EXPIRED`. | `link_id`, `order_id`, `attempt` (all optional; one of the first two required) |
+| `jumbo_pay_open` | Host action for an unpaid order: `{ action: "open_url", url, … }` so the caller opens it in the person's browser instead of copying it out of a message. | `order_id`, `link_id`, `attempt` (all optional; one of the first two required) |
+| `jumbo_payment_wait` | Bounded long-poll of the status (≤120 s per call): returns the last envelope plus `attempts`, `waited_seconds`, `changed`, `exhausted`. | `order_id`, `link_id`, `max_wait_seconds` (default 60) |
 | `jumbo_cache_stats` | Combined counters for the response and geocoding caches: enabled, hits, misses, hit rate, entries, evictions. | None |
 
 ---
@@ -247,7 +249,9 @@ exactly that.
     "message": "Jumbo — payment needed\n€ 68,45 · order 4821337\nhttps://www.jumbo.com/service/betalen/8f2c1d3e-…\nI'll confirm with Jumbo's API — no need to reply.",
     "dm_only": true,
     "unfurl_links": false,
-    "unfurl_media": false
+    "unfurl_media": false,
+    "open_in_browser": true,
+    "poll_hint_seconds": 30
   }
 }
 ```
@@ -260,6 +264,33 @@ Forward `forward.message` verbatim and honour the three transport fields:
   crawls the payment page on the person's behalf.
 - **Raw URL as text**, never a button or card block: it has to survive
   copy-paste onto a phone, where the bank app lives.
+- **`open_in_browser: true`** — a host hint, not an instruction to this server: the
+  browser belongs to the person, so the MCP process cannot open it. A client that
+  can launch one (desktop app, phone) should; a chat client can ignore it.
+- **`poll_hint_seconds`** — the same interval as `poll_after_seconds`, repeated in
+  the forward block so a host that only stores the message still knows when to
+  look again.
+
+`jumbo_pay_open` returns the single executable action for a host, with no message
+to parse:
+
+```json
+{
+  "action": "open_url",
+  "url": "https://www.jumbo.com/service/betalen/8f2c1d3e-…",
+  "order_id": "4821337",
+  "link_id": "8f2c1d3e-9a44-4a2b-9f31-6c1d7b2a4e55",
+  "state": "AWAITING_PAYMENT",
+  "poll_after_seconds": 30,
+  "poll_budget_seconds": 2700,
+  "handoff": "Open this URL in the person's own browser and let them pay; the card and the bank challenge stay with them. Never relay card data. Then read the status again."
+}
+```
+
+`jumbo_payment_wait` replaces the poll-it-yourself loop: one call sleeps
+`poll_after_seconds` and re-reads until the state leaves `AWAITING_PAYMENT`/
+`PROCESSING` or the ceiling (`120` s maximum, default `60`) is reached. It reports
+`exhausted: true` rather than implying anything settled.
 
 **`jumbo_payment_status`** reconciles the outcome on the same envelope, with
 `forward` always `null`. The state machine has four working states:

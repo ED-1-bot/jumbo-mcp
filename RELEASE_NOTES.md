@@ -9,6 +9,9 @@
 * **Degradation instead of failure**: when only one of the two records answers — no link id in the pay URL, or a failing link read — the envelope is still built and the reason is reported in `degraded`.
 * **Safety rails**: forwarded URLs must be `https` on `jumbo.com`/`adyen.com` (override with `JUMBO_MCP_PAY_URL_HOSTS`); off-allowlist URLs are withheld. `JUMBO_MCP_PAYLINK=off` removes both tools. Poll policy: 30 s for the first ten attempts, then 120 s, budget `JUMBO_MCP_PAYLINK_BUDGET_SECONDS` (default 45 min). `PROCESSING` is never reported as success, and no tool accepts, reads or forwards card data.
 * **Not included**: order placement, checkout, cancellation and any payment mutation. This release adds no write path.
+* **Executable hand-off**: the `forward` block now carries `open_in_browser: true` and `poll_hint_seconds`, so a host can act on it without parsing the message prose.
+* **`jumbo_pay_open`**: returns `{ action: "open_url", url, … }` for `AWAITING_PAYMENT` or a `FAILED` retry, plus the poll plan. The browser belongs to the person; the server never receives card data.
+* **`jumbo_payment_wait`**: bounded long-poll (≤120 s per call, default 60) that returns `attempts`, `waited_seconds`, `changed` and `exhausted` — replacing the 30-turn poll-it-by-hand loop.
 
 ---
 

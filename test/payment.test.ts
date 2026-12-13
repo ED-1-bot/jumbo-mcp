@@ -180,6 +180,8 @@ test("buildEnvelope: an unpaid order with a live link is forwardable", () => {
   assert.equal(env.forward!.dm_only, true);
   assert.equal(env.forward!.unfurl_links, false);
   assert.equal(env.forward!.unfurl_media, false);
+  assert.equal(env.forward!.open_in_browser, true);
+  assert.equal(env.forward!.poll_hint_seconds, env.poll_after_seconds);
 });
 
 test("buildEnvelope: a paid order carries no URL and no forward block", () => {

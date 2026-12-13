@@ -104,7 +104,12 @@ function route(over: { order?: any; link?: any } = {}) {
 test("payments: both tools are registered read-only", async () => {
   await withServer(async (c) => {
     const { tools } = await c.listTools();
-    for (const name of ["jumbo_get_payment_link", "jumbo_payment_status"]) {
+    for (const name of [
+      "jumbo_get_payment_link",
+      "jumbo_payment_status",
+      "jumbo_pay_open",
+      "jumbo_payment_wait",
+    ]) {
       const tool = tools.find((t: any) => t.name === name);
       assert.ok(tool, `${name} missing from tools/list`);
       assert.equal(tool.annotations?.readOnlyHint, true);
@@ -512,6 +517,8 @@ test("payments: JUMBO_MCP_PAYLINK=off removes the whole payment surface", async 
       assert.equal(tools.length, 20, "the read-only toolset must stand on its own");
       assert.ok(!tools.some((t: any) => t.name.startsWith("jumbo_get_payment_link")));
       assert.ok(!tools.some((t: any) => t.name === "jumbo_payment_status"));
+      assert.ok(!tools.some((t: any) => t.name === "jumbo_pay_open"));
+      assert.ok(!tools.some((t: any) => t.name === "jumbo_payment_wait"));
       await assert.rejects(() =>
         c.callTool({ name: "jumbo_get_payment_link", arguments: { link_id: UUID } })
       );
@@ -520,4 +527,73 @@ test("payments: JUMBO_MCP_PAYLINK=off removes the whole payment surface", async 
     if (before === undefined) delete process.env.JUMBO_MCP_PAYLINK;
     else process.env.JUMBO_MCP_PAYLINK = before;
   }
+});
+
+// ------------------------------------------------------------------- pay_open
+
+test("pay_open: returns an executable open_url action instead of prose", async () => {
+  route();
+  await withServer(async (c) => {
+    const r: any = await c.callTool({
+      name: "jumbo_pay_open",
+      arguments: { order_id: 12345 },
+    });
+    assert.ok(!r.isError, textOf(r));
+    const action = payloadOf(r);
+    assert.equal(action.action, "open_url");
+    assert.equal(action.url, PAY_URL);
+    assert.equal(action.state, "AWAITING_PAYMENT");
+    assert.equal(action.poll_after_seconds, 30);
+    assert.equal(action.poll_budget_seconds, 2700);
+    assert.match(action.handoff, /never relay card data/i);
+  });
+});
+
+test("pay_open: a settled order yields no action, with the reason stated", async () => {
+  route({ order: { paymentLink: { url: PAY_URL, isAuthorized: true } } });
+  await withServer(async (c) => {
+    const r: any = await c.callTool({
+      name: "jumbo_pay_open",
+      arguments: { order_id: 12345 },
+    });
+    assert.ok(!r.isError, textOf(r));
+    const payload = payloadOf(r);
+    assert.equal(payload.action, null);
+    assert.equal(payload.state, "PAID");
+    assert.match(payload.reason, /Already paid/);
+  });
+});
+
+// ------------------------------------------------------------- payment_wait
+
+test("payment_wait: an in-flight payment returns exhausted, never a fake settlement", async () => {
+  route();
+  await withServer(async (c) => {
+    const r: any = await c.callTool({
+      name: "jumbo_payment_wait",
+      arguments: { order_id: 12345, max_wait_seconds: 1 },
+    });
+    assert.ok(!r.isError, textOf(r));
+    const payload = payloadOf(r);
+    assert.equal(payload.exhausted, true);
+    assert.equal(payload.changed, false);
+    assert.equal(payload.envelope.state, "AWAITING_PAYMENT");
+    assert.equal(payload.envelope.settled, false);
+    assert.ok(payload.attempts >= 1);
+    assert.match(payload.next_action, /jumbo_payment_wait again/);
+  });
+});
+
+test("payment_wait: max_wait_seconds is bounded by the schema", async () => {
+  route();
+  calls = [];
+  await withServer(async (c) => {
+    const r: any = await c.callTool({
+      name: "jumbo_payment_wait",
+      arguments: { order_id: 12345, max_wait_seconds: 500 },
+    });
+    assert.equal(r.isError, true, "an out-of-range ceiling must be rejected");
+    assert.match(textOf(r), /validation error|MCP error/i);
+    assert.equal(calls.length, 0, "bad input must not reach the network");
+  });
 });

@@ -12,7 +12,8 @@ import {
   JumboClient,
   JumboShoppingListError,
 } from "./client.js";
-import { buildEnvelope, parseLinkIdFromUrl, samePayUrl } from "./payment.js";
+import { buildEnvelope, buildPaymentAction, parseLinkIdFromUrl, samePayUrl } from "./payment.js";
+import { MAX_WAIT_SECONDS, clampWaitSeconds, waitForSettlement } from "./payment-wait.js";
 import { resolveHttpConfigFromEnv, startHttpServer } from "./http.js";
 import {
   decodeJwtPayload,
@@ -814,6 +815,143 @@ export function createServer(customClient?: JumboClient): McpServer {
           return {
             content: [
               { type: "text", text: JSON.stringify({ ...envelope, forward: null }, null, 2) },
+            ],
+          };
+        } catch (error: any) {
+          return toolError(error);
+        }
+      }
+    );
+
+    server.registerTool(
+      "jumbo_pay_open",
+      {
+        title: "Open Jumbo Payment Page",
+        description:
+          "Return the single action a host can execute for an unpaid order: open this URL in the " +
+          "person's OWN browser. Resolves the same envelope as jumbo_get_payment_link, then hands " +
+          "back `{ action: \"open_url\", url, ... }` for AWAITING_PAYMENT (pay URL) or a FAILED " +
+          "attempt (retry URL), plus the poll plan. This server cannot open a browser and must " +
+          "never receive card data: the card and the bank challenge stay with the person. " +
+          "Read-only. Supply order_id (preferred) or link_id.",
+        annotations: { readOnlyHint: true },
+        inputSchema: z.object({
+          order_id: z
+            .number()
+            .int()
+            .positive()
+            .optional()
+            .describe("Jumbo order id (numeric, as returned by the orders list)"),
+          link_id: z
+            .string()
+            .min(8)
+            .max(120)
+            .optional()
+            .describe("Payment link UUID, when it is already known"),
+          attempt: z
+            .number()
+            .int()
+            .min(0)
+            .max(500)
+            .optional()
+            .describe("Poll attempt counter; picks the next poll interval"),
+        }),
+      },
+      async ({ order_id, link_id, attempt }) => {
+        try {
+          const envelope = await resolvePaymentEnvelope(client, { order_id, link_id, attempt });
+          const action = buildPaymentAction(envelope);
+          if (!action) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify(
+                    {
+                      action: null,
+                      state: envelope.state,
+                      settled: envelope.settled,
+                      degraded: envelope.degraded,
+                      reason:
+                        envelope.state === "PAID"
+                          ? "Already paid; nothing to open."
+                          : envelope.state === "EXPIRED"
+                            ? "The payment link expired; a new order is needed."
+                            : "No forwardable pay or retry URL is available for this state.",
+                    },
+                    null,
+                    2
+                  ),
+                },
+              ],
+            };
+          }
+          return { content: [{ type: "text", text: JSON.stringify(action, null, 2) }] };
+        } catch (error: any) {
+          return toolError(error);
+        }
+      }
+    );
+
+    server.registerTool(
+      "jumbo_payment_wait",
+      {
+        title: "Wait for Jumbo Payment Settlement",
+        description:
+          "Bounded long-poll of jumbo_payment_status: reads the envelope, sleeps `poll_after_seconds` " +
+          "and reads again until the state leaves AWAITING_PAYMENT/PROCESSING or the wait budget " +
+          "(" + MAX_WAIT_SECONDS + " s maximum per call) runs out. Returns the last envelope plus " +
+          "attempts, waited_seconds, `changed` and `exhausted`. Use it instead of calling the status " +
+          "tool in a loop; poll again in a later call while `exhausted` is true. PROCESSING is never " +
+          "a success. Read-only. Supply order_id (preferred) or link_id.",
+        annotations: { readOnlyHint: true },
+        inputSchema: z.object({
+          order_id: z
+            .number()
+            .int()
+            .positive()
+            .optional()
+            .describe("Jumbo order id (numeric, as returned by the orders list)"),
+          link_id: z
+            .string()
+            .min(8)
+            .max(120)
+            .optional()
+            .describe("Payment link UUID, when it is already known"),
+          max_wait_seconds: z
+            .number()
+            .int()
+            .min(1)
+            .max(MAX_WAIT_SECONDS)
+            .optional()
+            .describe("Ceiling for this call; clamped to " + MAX_WAIT_SECONDS + " s (default 60)"),
+        }),
+      },
+      async ({ order_id, link_id, max_wait_seconds }) => {
+        try {
+          let attempt = 0;
+          const result = await waitForSettlement({
+            maxWaitSeconds: clampWaitSeconds(max_wait_seconds),
+            readEnvelope: () =>
+              resolvePaymentEnvelope(client, { order_id, link_id, attempt: attempt++ }),
+          });
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    ...result,
+                    forward: undefined,
+                    poll_after_seconds: result.envelope.poll_after_seconds,
+                    next_action: result.exhausted
+                      ? "Still in flight: call jumbo_payment_wait again, or hand the pay URL over with jumbo_pay_open."
+                      : undefined,
+                  },
+                  null,
+                  2
+                ),
+              },
             ],
           };
         } catch (error: any) {
