@@ -86,7 +86,8 @@ const EXPECTED_TOOLS = [
 test("tools/list exposes all 22 tools with the expected names", async () => {
   await withServer(async (c) => {
     const { tools } = await c.listTools();
-    assert.equal(tools.length, 22);    assert.deepEqual(tools.map((t: any) => t.name).sort(), [...EXPECTED_TOOLS].sort());
+    assert.equal(tools.length, 22);
+    assert.deepEqual(tools.map((t: any) => t.name).sort(), [...EXPECTED_TOOLS].sort());
   });
 });
 

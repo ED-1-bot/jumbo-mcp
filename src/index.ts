@@ -12,7 +12,9 @@ import {
   JumboClient,
   JumboShoppingListError,
 } from "./client.js";
-import { buildEnvelope, parseLinkIdFromUrl, samePayUrl } from "./payment.js";import {
+import { buildEnvelope, parseLinkIdFromUrl, samePayUrl } from "./payment.js";
+import { resolveHttpConfigFromEnv, startHttpServer } from "./http.js";
+import {
   decodeJwtPayload,
   getTokensFilePath,
   loadTokens,
@@ -23,7 +25,20 @@ import { buildEnvelope, parseLinkIdFromUrl, samePayUrl } from "./payment.js";imp
 // Load local .env if present
 dotenv.config();
 
-const client = new JumboClient();
+function loadPackageVersion(): string {
+  try {
+    const raw = fs.readFileSync(
+      new URL("../package.json", import.meta.url),
+      "utf-8"
+    );
+    return JSON.parse(raw).version || "0.6.0";
+  } catch {
+    return "0.6.0";
+  }
+}
+
+const SERVER_VERSION = loadPackageVersion();
+const defaultClient = new JumboClient();
 
 /**
  * Shape an MCP tool error. Shopping-list union errors carry the API's own
@@ -57,18 +72,26 @@ function toolError(error: any) {
 }
 
 async function showStatus(): Promise<void> {
-  let tokens = loadTokens();
+  const client = defaultClient;
+  let tokens = await loadTokens();
   if (!tokens && process.env.JUMBO_REFRESH_TOKEN) {
+    // Bootstrap: the only moment JUMBO_REFRESH_TOKEN is authoritative. The
+    // rotated token it yields is only useful if it lands on disk, so a failed
+    // write/refresh is reported, never swallowed.
     try {
       tokens = await refreshTokens();
-    } catch {
-      // Ignore
+    } catch (error: any) {
+      console.error(`⚠️ Bootstrap from JUMBO_REFRESH_TOKEN failed: ${error.message}`);
     }
   }
   if (!tokens) {
     console.log("❌ Not logged in. No tokens found.");
     console.log(`Expected tokens at: ${getTokensFilePath()}`);
     console.log("\nRun 'npx jumbo-mcp login' or set JUMBO_REFRESH_TOKEN.");
+    console.log(
+      "In a container, also set JUMBO_TOKENS_FILE to a writable path on a persistent volume " +
+        "(the env token is bootstrap-only; the rotated token must be persisted)."
+    );
     return;
   }
 
@@ -116,11 +139,14 @@ async function showStatus(): Promise<void> {
  * exception is a `link_id` that contradicts the order's own pay link: two
  * different payments must never be merged into one envelope.
  */
-async function resolvePaymentEnvelope(input: {
-  order_id?: number;
-  link_id?: string;
-  attempt?: number;
-}): Promise<ReturnType<typeof buildEnvelope>> {
+async function resolvePaymentEnvelope(
+  client: JumboClient,
+  input: {
+    order_id?: number;
+    link_id?: string;
+    attempt?: number;
+  }
+): Promise<ReturnType<typeof buildEnvelope>> {
   if (input.order_id == null && !input.link_id) {
     throw new Error("Provide an order_id or a link_id.");
   }
@@ -193,10 +219,11 @@ async function resolvePaymentEnvelope(input: {
  * Build the MCP server with all tools registered. Exported so tests can drive
  * the real handler over an in-memory transport.
  */
-export function createServer(): McpServer {
+export function createServer(customClient?: JumboClient): McpServer {
+  const client = customClient || defaultClient;
   const server = new McpServer({
     name: "jumbo-mcp",
-    version: "0.5.0",
+    version: SERVER_VERSION,
   });
 
   // Tool: Login (Agent auth verification)
@@ -739,7 +766,7 @@ export function createServer(): McpServer {
       },
       async ({ order_id, link_id, attempt }) => {
         try {
-          const envelope = await resolvePaymentEnvelope({ order_id, link_id, attempt });
+          const envelope = await resolvePaymentEnvelope(client, { order_id, link_id, attempt });
           return { content: [{ type: "text", text: JSON.stringify(envelope, null, 2) }] };
         } catch (error: any) {
           return toolError(error);
@@ -782,7 +809,7 @@ export function createServer(): McpServer {
       },
       async ({ link_id, order_id, attempt }) => {
         try {
-          const envelope = await resolvePaymentEnvelope({ order_id, link_id, attempt });
+          const envelope = await resolvePaymentEnvelope(client, { order_id, link_id, attempt });
           // Reconciliation does not re-send the hand-off block.
           return {
             content: [
@@ -798,10 +825,68 @@ export function createServer(): McpServer {
   return server;
 }
 
-async function startServer(): Promise<void> {
+function readFlag(args: string[], name: string): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg.startsWith(`--${name}=`)) {
+      return arg.slice(name.length + 3);
+    }
+    if (arg === `--${name}` && i + 1 < args.length) {
+      return args[i + 1];
+    }
+  }
+  return undefined;
+}
+
+function isHttpMode(args: string[]): boolean {
+  if (args[0]?.toLowerCase() === "http") return true;
+  const flag = readFlag(args, "transport")?.toLowerCase();
+  if (flag === "http" || flag === "streamable-http") return true;
+  const env = process.env.MCP_TRANSPORT?.toLowerCase();
+  return env === "http" || env === "streamable-http";
+}
+
+async function startStdioServer(): Promise<void> {
   const server = createServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
+}
+
+async function startStreamableHttp(args: string[]): Promise<void> {
+  const portRaw = readFlag(args, "port");
+  const port = portRaw !== undefined ? Number.parseInt(portRaw, 10) : undefined;
+  const host = readFlag(args, "host");
+  const mcpPath = readFlag(args, "path");
+  const enableJsonResponse = args.includes("--json") ? true : undefined;
+
+  const config = resolveHttpConfigFromEnv({
+    host,
+    port: port !== undefined && Number.isFinite(port) ? port : undefined,
+    path: mcpPath,
+    enableJsonResponse,
+    version: SERVER_VERSION,
+    client: defaultClient,
+  });
+
+  const running = await startHttpServer({
+    ...config,
+    createServer,
+  });
+
+  process.stderr.write(
+    `jumbo-mcp Streamable HTTP listening on ${running.url} (health: ${running.healthUrl})\n`
+  );
+
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    await running.close();
+    process.exit(0);
+  };
+
+  process.once("SIGINT", () => void shutdown());
+  process.once("SIGTERM", () => void shutdown());
 }
 
 async function main() {
@@ -814,8 +899,10 @@ async function main() {
     await loginCli({ manual, save });
   } else if (cmd === "status") {
     await showStatus();
+  } else if (isHttpMode(args)) {
+    await startStreamableHttp(args);
   } else {
-    await startServer();
+    await startStdioServer();
   }
 }
 
