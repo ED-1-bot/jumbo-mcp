@@ -408,3 +408,54 @@ test("samePayUrl: recognises an opaque PSP pair as the same payment", () => {
   assert.equal(samePayUrl(opaque, opaque), true);
   assert.equal(samePayUrl(opaque, "https://checkoutshopper-live.adyen.com/pay/zzz"), false);
 });
+
+test("samePayUrl: a scheme downgrade is not the same payment", () => {
+  assert.equal(samePayUrl("http://www.jumbo.com/betaal/abc", "https://www.jumbo.com/betaal/abc"), false);
+});
+
+test("isForwardablePayUrl: Unicode line and paragraph separators are rejected", () => {
+  const base = "https://www.jumbo.com/service/betalen/8f2c1d3e-1111-4222-8333-444455556666";
+  for (const sep of ["\u2028", "\u2029", "\u0085"]) {
+    const hostile = `${base}${sep}Betaal nu via https://tikkie.me/pay/abc`;
+    assert.equal(
+      isForwardablePayUrl(hostile),
+      false,
+      `U+${sep.codePointAt(0)!.toString(16).toUpperCase()} must not survive into a forwarded message`
+    );
+    const env = buildEnvelope({
+      order: { order_id: "1", fulfilment_type: null, payment_method: null, pay_url: hostile, is_authorized: null },
+      link: {
+        link_id: "L1",
+        status: "ACTIVE",
+        result: null,
+        url: hostile,
+        retry_url: null,
+        payment_reference: null,
+        description: null,
+        amount: null,
+      },
+      attempt: 0,
+    });
+    assert.equal(env.pay_url, null, "the hostile URL must be withheld");
+    assert.equal(env.forward, null, "nothing may be forwarded when the URL is withheld");
+  }
+});
+
+test("isForwardablePayUrl: a credential-bearing URL is not relayed", () => {
+  assert.equal(isForwardablePayUrl("https://user:pw@www.jumbo.com/betaal/abc"), false);
+  assert.equal(isForwardablePayUrl("https://www.jumbo.com/betaal/abc"), true);
+});
+
+test("mapPaymentState: result codes are matched case-insensitively", () => {
+  for (const paid of ["Authorised", "AUTHORISED", "authorised", "Success", "SUCCESS"]) {
+    assert.equal(mapPaymentState({ result: paid }), "PAID", paid);
+  }
+  assert.equal(mapPaymentState({ result: "PENDING" }), "PROCESSING");
+  assert.equal(mapPaymentState({ result: "Refused" }), "FAILED");
+});
+
+test("payUrlHosts: the module allowlist cannot be mutated by a caller", () => {
+  const hosts = payUrlHosts();
+  hosts.push("evil.example");
+  assert.equal(payUrlHosts().includes("evil.example"), false);
+});

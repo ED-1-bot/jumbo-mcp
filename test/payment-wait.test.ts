@@ -64,7 +64,8 @@ test("wait returns immediately when the payment is already settled", async () =>
   });
   assert.equal(reads, 1);
   assert.equal(result.attempts, 1);
-  assert.equal(result.changed, true);
+  // Nothing changed: the payment was already settled before the wait started.
+  assert.equal(result.changed, false);
   assert.equal(result.exhausted, false);
   assert.equal(result.envelope.state, "PAID");
   assert.equal(result.waited_seconds, 0);
@@ -131,7 +132,7 @@ test("a FAILED state ends the wait and offers the retry handle", async () => {
     now: c.now,
     sleep: c.sleep,
   });
-  assert.equal(result.changed, true);
+  assert.equal(result.changed, false, "a state that was already FAILED did not change");
   const action = buildPaymentAction(result.envelope);
   assert.equal(action?.action, "open_url");
   assert.equal(action?.url, "https://www.jumbo.com/betaal/retry");
@@ -166,4 +167,49 @@ test("buildPaymentAction refuses an off-allowlist retry URL", () => {
   assert.equal(evil.retry_url, null);
   assert.equal(buildPaymentAction(evil), null);
   assert.equal(evil.degraded.length, 1);
+});
+
+test("buildPaymentAction does not send anyone polling a failed link", () => {
+  const failed = envelope({ state: "FAILED", result: "Refused", retry: "https://www.jumbo.com/betaal/r2" });
+  const action = buildPaymentAction(failed);
+  assert.equal(action?.poll_after_seconds, 0, "a retry mints a new link; this handle is dead");
+  assert.match(action!.handoff, /new payment link/i);
+});
+
+test("clampWaitSeconds coerces strings and treats Infinity as the ceiling", () => {
+  assert.equal(clampWaitSeconds("120" as any), 120);
+  assert.equal(clampWaitSeconds("7" as any), 7);
+  assert.equal(clampWaitSeconds(Number.POSITIVE_INFINITY), MAX_WAIT_SECONDS);
+  assert.equal(clampWaitSeconds(Number.NaN), 60);
+  assert.equal(clampWaitSeconds(-5), 1);
+  assert.equal(clampWaitSeconds(500), MAX_WAIT_SECONDS);
+});
+
+test("a read that never answers is abandoned instead of holding the call", async () => {
+  await assert.rejects(
+    () =>
+      waitForSettlement({
+        readEnvelope: () => new Promise(() => {}), // never resolves
+        maxWaitSeconds: 1,
+      }),
+    /timed out/i,
+    "the first read must be bounded by the budget and surfaced as an error"
+  );
+});
+
+test("a read that throws keeps the last known envelope", async () => {
+  let call = 0;
+  const result = await waitForSettlement({
+    readEnvelope: async () => {
+      call += 1;
+      if (call === 1) return envelope({ state: "PROCESSING", result: "Pending" });
+      throw new Error("upstream exploded");
+    },
+    maxWaitSeconds: 120,
+    sleep: async () => {},
+  });
+  assert.equal(result.envelope.state, "PROCESSING");
+  assert.equal(result.read_error, "upstream exploded");
+  assert.equal(result.exhausted, true);
+  assert.equal(result.changed, false);
 });

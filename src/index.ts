@@ -752,6 +752,7 @@ export function createServer(customClient?: JumboClient): McpServer {
             .describe("Jumbo order id (numeric, as returned by the orders list)"),
           link_id: z
             .string()
+            .trim()
             .min(8)
             .max(120)
             .optional()
@@ -789,6 +790,7 @@ export function createServer(customClient?: JumboClient): McpServer {
         inputSchema: z.object({
           link_id: z
             .string()
+            .trim()
             .min(8)
             .max(120)
             .optional()
@@ -844,6 +846,7 @@ export function createServer(customClient?: JumboClient): McpServer {
             .describe("Jumbo order id (numeric, as returned by the orders list)"),
           link_id: z
             .string()
+            .trim()
             .min(8)
             .max(120)
             .optional()
@@ -914,6 +917,7 @@ export function createServer(customClient?: JumboClient): McpServer {
             .describe("Jumbo order id (numeric, as returned by the orders list)"),
           link_id: z
             .string()
+            .trim()
             .min(8)
             .max(120)
             .optional()
@@ -942,10 +946,13 @@ export function createServer(customClient?: JumboClient): McpServer {
                 text: JSON.stringify(
                   {
                     ...result,
-                    forward: undefined,
-                    poll_after_seconds: result.envelope.poll_after_seconds,
+                    // The hand-off block belongs to the link tools; a settlement
+                    // read must not re-send a payment message.
+                    envelope: { ...result.envelope, forward: null },
                     next_action: result.exhausted
-                      ? "Still in flight: call jumbo_payment_wait again, or hand the pay URL over with jumbo_pay_open."
+                      ? result.read_timeout
+                        ? "A read exceeded the wait budget; the upstream call is slow. Retry with jumbo_payment_status."
+                        : "Still in flight: call jumbo_payment_wait again, or hand the pay URL over with jumbo_pay_open."
                       : undefined,
                   },
                   null,

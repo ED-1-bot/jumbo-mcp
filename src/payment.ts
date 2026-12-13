@@ -92,12 +92,12 @@ const DEFAULT_PAY_URL_HOSTS = ["jumbo.com", "adyen.com"];
 
 export function payUrlHosts(): string[] {
   const raw = process.env.JUMBO_MCP_PAY_URL_HOSTS;
-  if (!raw) return DEFAULT_PAY_URL_HOSTS;
+  if (!raw) return [...DEFAULT_PAY_URL_HOSTS];
   const hosts = raw
     .split(",")
     .map((h) => h.trim().toLowerCase())
     .filter(Boolean);
-  return hosts.length > 0 ? hosts : DEFAULT_PAY_URL_HOSTS;
+  return hosts.length > 0 ? hosts : [...DEFAULT_PAY_URL_HOSTS];
 }
 
 /**
@@ -105,8 +105,13 @@ export function payUrlHosts(): string[] {
  * parsing, so a hostile `https://jumbo.com/pay\nINJECTED` clears the host check
  * while the raw string keeps its line break — which then lands in the forwarded
  * message as a second line.
+ *
+ * U+0085 (NEL), U+2028 (line separator) and U+2029 (paragraph separator) are not
+ * C0 controls but every renderer treats them as line breaks, so they belong in
+ * the same class: `new URL()` percent-encodes them in the parsed copy while the
+ * raw string keeps them.
  */
-const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/;
 
 export function isForwardablePayUrl(url: string | null | undefined): boolean {
   if (!url) return false;
@@ -118,6 +123,9 @@ export function isForwardablePayUrl(url: string | null | undefined): boolean {
     return false;
   }
   if (parsed.protocol !== "https:") return false;
+  // `https://user:pw@jumbo.com/x` resolves to jumbo.com, so it is not an allowlist
+  // bypass — but a credential-bearing prefix is not something to relay either.
+  if (parsed.username || parsed.password) return false;
   const host = parsed.hostname.toLowerCase();
   return payUrlHosts().some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
 }
@@ -145,7 +153,8 @@ export function samePayUrl(
   } catch {
     return null;
   }
-  const norm = (u: URL) => `${u.host.toLowerCase()}${u.pathname.replace(/\/+$/, "")}`;
+  const norm = (u: URL) =>
+    `${u.protocol}//${u.host.toLowerCase()}${u.pathname.replace(/\/+$/, "")}`;
   return norm(ua) === norm(ub);
 }
 
@@ -167,14 +176,15 @@ export function parseLinkIdFromUrl(url: string | null | undefined): string | nul
   return UUID_RE.test(last) ? last : null;
 }
 
-const PAID_RESULTS = new Set(["Authorised", "Authorized", "Success"]);
-const PROCESSING_RESULTS = new Set(["Received", "Pending"]);
-const FAILED_RESULTS = new Set(["Cancelled", "Canceled", "Refused", "Error"]);
+const PAID_RESULTS = new Set(["authorised", "authorized", "success"]);
+const PROCESSING_RESULTS = new Set(["received", "pending"]);
+const FAILED_RESULTS = new Set(["cancelled", "canceled", "refused", "error"]);
 
 /**
- * Map Jumbo's two codes onto one of four terminal-free states. `Received` and
- * `Pending` are PROCESSING, never success — the result page in the app maps them
- * the same way.
+ * Map Jumbo's two codes onto one of five states. `Received` and `Pending` are
+ * PROCESSING, never success — the result page in the app maps them the same way.
+ * `result` is matched case-insensitively: a casing change on the provider side
+ * must not strand a paid order in PROCESSING until the poll budget expires.
  */
 export function mapPaymentState(input: {
   status?: string | null;
@@ -183,7 +193,7 @@ export function mapPaymentState(input: {
 }): PaymentState {
   if (input.isAuthorized === true) return "PAID";
 
-  const result = (input.result ?? "").trim();
+  const result = (input.result ?? "").trim().toLowerCase();
   if (PAID_RESULTS.has(result)) return "PAID";
   if (PROCESSING_RESULTS.has(result)) return "PROCESSING";
   if (FAILED_RESULTS.has(result)) return "FAILED";
@@ -382,10 +392,18 @@ export function buildPaymentAction(envelope: PaymentLinkEnvelope): PaymentAction
     order_id: envelope.order_id,
     link_id: envelope.link_id,
     state: envelope.state,
-    poll_after_seconds: envelope.poll_after_seconds || nextPollSeconds(0),
+    // A retry mints a NEW link: re-reading this one can never report the retry's
+    // outcome, so a poll hint here would send the host chasing a dead handle.
+    poll_after_seconds:
+      envelope.state === "AWAITING_PAYMENT"
+        ? envelope.poll_after_seconds || nextPollSeconds(0)
+        : 0,
     poll_budget_seconds: envelope.poll_budget_seconds,
     handoff:
-      "Open this URL in the person's own browser and let them pay; the card and the " +
-      "bank challenge stay with them. Never relay card data. Then read the status again.",
+      envelope.state === "AWAITING_PAYMENT"
+        ? "Open this URL in the person's own browser and let them pay; the card and " +
+          "the bank challenge stay with them. Never relay card data. Then read the status again."
+        : "This attempt failed. Open the retry URL in the person's own browser; a successful " +
+          "retry creates a new payment link, so re-read the order rather than polling this one.",
   };
 }

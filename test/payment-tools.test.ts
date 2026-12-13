@@ -597,3 +597,40 @@ test("payment_wait: max_wait_seconds is bounded by the schema", async () => {
     assert.equal(calls.length, 0, "bad input must not reach the network");
   });
 });
+
+test("pay_open: a failed attempt hands over the retry URL, with no poll hint", async () => {
+  route({
+    link: {
+      result: "Refused",
+      retryPaymentUrl: "https://www.jumbo.com/service/betalen/8f2c1d3e-1111-4222-8333-444455556666/opnieuw",
+    },
+  });
+  await withServer(async (c) => {
+    const r: any = await c.callTool({
+      name: "jumbo_pay_open",
+      arguments: { order_id: 12345 },
+    });
+    assert.ok(!r.isError, textOf(r));
+    const action = payloadOf(r);
+    assert.equal(action.action, "open_url");
+    assert.equal(action.state, "FAILED");
+    assert.match(action.url, /opnieuw$/);
+    assert.equal(action.poll_after_seconds, 0, "polling a failed link can never report the retry");
+    assert.match(action.handoff, /new payment link/i);
+  });
+});
+
+test("pay_open: an expired link has nothing to open", async () => {
+  route({ link: { status: "EXPIRED" } });
+  await withServer(async (c) => {
+    const r: any = await c.callTool({
+      name: "jumbo_pay_open",
+      arguments: { order_id: 12345 },
+    });
+    assert.ok(!r.isError, textOf(r));
+    const payload = payloadOf(r);
+    assert.equal(payload.action, null);
+    assert.equal(payload.state, "EXPIRED");
+    assert.match(payload.reason, /expired/i);
+  });
+});
