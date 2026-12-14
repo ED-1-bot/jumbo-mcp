@@ -1,6 +1,6 @@
 /**
  * Promo-digest regression tests for the two review items: the promo-tag
- * dependency of `matched`, and the `digestPause` throttle. Mocked HTTP only.
+ * dependency of `matched`, and the `throttlePause` throttle. Mocked HTTP only.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -61,6 +61,18 @@ function handlerWithProduct(product: any) {
               },
             })
           : json({ data: { receiptOverview: { totalResults: 2, pageSize: 25, currentPage: 1, receipts: [] } } });
+      case "GetDigitalReceiptBatch": {
+        const receipt = {
+          receiptImage: { image: receiptDoc(["OMSCHRIJVING", "Melk 2,19", "Totaal 2,19"]) },
+          store: { name: "J" },
+          purchaseEndOn: recent(1),
+        };
+        const data: Record<string, any> = {};
+        for (const key of Object.keys(body.variables || {})) {
+          data[key.replace(/^transactionId/, "r")] = receipt;
+        }
+        return json({ data });
+      }
       case "GetDigitalReceipt":
         return json({
           data: { receipt: { receiptImage: { image: receiptDoc(["OMSCHRIJVING", "Melk 2,19", "Totaal 2,19"]) }, store: { name: "J" }, purchaseEndOn: recent(1) } },
@@ -116,7 +128,7 @@ test("matched requires a promotion tag: promoPrice + a promotions entry IS an of
 
 // ------------------------------------------------------------------ throttle
 
-test("digestPause: a jittered 120-200ms pause runs between fetches and searches", async () => {
+test("throttlePause: a jittered 120-200ms pause precedes each batch and search", async () => {
   installFetch(
     handlerWithProduct({
       ...BASE_PRODUCT,
@@ -142,14 +154,14 @@ test("digestPause: a jittered 120-200ms pause runs between fetches and searches"
     (globalThis as any).setTimeout = realSetTimeout;
   }
 
-  // 2 receipt-detail fetches + 1 per-term search = 3 pauses.
-  assert.equal(delays.length, 3, `expected 3 throttled pauses, saw ${delays.length}`);
+  // 1 receipt-detail batch (2 receipts in one aliased request) + 1 per-term search = 2 pauses.
+  assert.equal(delays.length, 2, `expected 2 throttled pauses, saw ${delays.length}`);
   for (const ms of delays) {
     assert.ok(ms >= 120 && ms < 200, `pause ${ms}ms outside the 120-200ms window`);
   }
 });
 
-test("digestPause: no pause is issued when there is nothing to fetch", async () => {
+test("throttlePause: no pause is issued when there is nothing to fetch", async () => {
   installFetch((body) => {
     switch (op(body)) {
       case "GetReceiptOverview":
