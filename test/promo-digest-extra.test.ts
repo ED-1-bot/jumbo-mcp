@@ -188,3 +188,35 @@ test("throttlePause: no pause is issued when there is nothing to fetch", async (
   }
   assert.equal(delays.length, 0);
 });
+
+test("throttlePause: a warm digest issues no pause because every throttled call is cached", async () => {
+  installFetch(
+    handlerWithProduct({
+      ...BASE_PRODUCT,
+      price: { price: 219, promoPrice: 169, pricePerUnit: { price: 169, unit: "L" } },
+      promotions: [{ id: "p1", tags: [{ text: "2e halve prijs" }] }],
+    })
+  );
+
+  const delays: number[] = [];
+  const realSetTimeout = globalThis.setTimeout;
+  (globalThis as any).setTimeout = ((fn: any, ms?: number) => {
+    delays.push(ms ?? 0);
+    fn();
+    return 0;
+  }) as any;
+
+  const client = new JumboClient();
+  try {
+    const cold = await client.getPromoDigest({});
+    assert.equal(cold.matched_count, 1);
+    assert.equal(delays.length, 2, "cold digest pauses once per throttled miss");
+
+    delays.length = 0;
+    const warm = await client.getPromoDigest({});
+    assert.equal(warm.matched_count, 1);
+    assert.equal(delays.length, 0, "cached digest must not sleep");
+  } finally {
+    (globalThis as any).setTimeout = realSetTimeout;
+  }
+});

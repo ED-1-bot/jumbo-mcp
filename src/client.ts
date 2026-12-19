@@ -362,7 +362,8 @@ export class JumboClient {
     variables?: Record<string, any>,
     clientName: string = "JUMBO_WEB-loyalty",
     retryOn401: boolean = true,
-    accessTokenOverride?: string
+    accessTokenOverride?: string,
+    throttle: boolean = false
   ): Promise<T> {
     const operationName = OPERATION_NAME_RE.exec(query)?.[1] ?? "";
     // The kill switch is checked here, not only when the cache is built: an
@@ -370,6 +371,7 @@ export class JumboClient {
     const ttl = cachingEnabled() ? OPERATION_TTL[operationName] : undefined;
 
     if (ttl === undefined) {
+      if (throttle) await this.throttlePause();
       return await this.executeGraphqlRaw<T>(
         query,
         variables,
@@ -394,15 +396,18 @@ export class JumboClient {
     return await this.cache.wrap<T>(
       key,
       ttl,
-      () =>
-        this.executeGraphqlRaw<T>(
+      async () => {
+        // The pause paces upstream traffic only: a cache hit costs nothing.
+        if (throttle) await this.throttlePause();
+        return await this.executeGraphqlRaw<T>(
           query,
           variables,
           clientName,
           retryOn401,
           accessTokenOverride,
           authHeaders
-        ),
+        );
+      },
       OPERATION_CACHE_PREDICATE[operationName]
     );
   }
@@ -873,7 +878,10 @@ export class JumboClient {
     return out;
   }
 
-  async getReceiptDetails(transactionId: string): Promise<ReceiptDetails> {
+  async getReceiptDetails(
+    transactionId: string,
+    options: { throttle?: boolean } = {}
+  ): Promise<ReceiptDetails> {
     const q = `
     query GetDigitalReceipt($transactionId: String) {
       receipt(transactionId: $transactionId) {${DIGITAL_RECEIPT_FIELDS}      }
@@ -893,7 +901,10 @@ export class JumboClient {
       const data = await this.executeGraphql<any>(
         q,
         { transactionId: candidate.value },
-        "JUMBO_WEB-orders"
+        "JUMBO_WEB-orders",
+        true,
+        undefined,
+        options.throttle === true
       );
       if (data?.receipt) {
         receipt = data.receipt;
@@ -957,7 +968,8 @@ export class JumboClient {
    * remaining candidate forms for any alias that comes back null.
    */
   private async fetchReceiptDetailsBatch(
-    transactionIds: string[]
+    transactionIds: string[],
+    throttle: boolean = false
   ): Promise<Array<ReceiptDetails | null>> {
     if (transactionIds.length === 0) return [];
     const variables: Record<string, string> = {};
@@ -968,7 +980,10 @@ export class JumboClient {
     const data = await this.executeGraphql<any>(
       buildDigitalReceiptBatchQuery(transactionIds.length),
       variables,
-      "JUMBO_WEB-orders"
+      "JUMBO_WEB-orders",
+      true,
+      undefined,
+      throttle
     );
     return transactionIds.map((id, index) => {
       const raw = data?.[`r${index}`];
@@ -982,12 +997,13 @@ export class JumboClient {
    * resolve. Failures come back as null instead of aborting the whole set.
    */
   private async getReceiptDetailsMany(
-    transactionIds: string[]
+    transactionIds: string[],
+    throttle: boolean = false
   ): Promise<Array<ReceiptDetails | null>> {
     const results: Array<ReceiptDetails | null> = transactionIds.map(() => null);
     if (transactionIds.length === 0) return results;
     const all = transactionIds.map((_, index) => index);
-    await this.batchResolveReceipts(transactionIds, results, all);
+    await this.batchResolveReceipts(transactionIds, results, all, throttle);
 
     let unresolved = all.filter((index) => !results[index]);
     if (unresolved.length > 0) {
@@ -995,14 +1011,14 @@ export class JumboClient {
       // form is not that one, resolve a single receipt the full way to learn
       // the form, re-batch the rest with it, and only then fall back per receipt.
       const first = unresolved[0];
-      await this.walkReceiptForms(transactionIds, results, [first]);
+      await this.walkReceiptForms(transactionIds, results, [first], throttle);
       unresolved = unresolved.slice(1);
       if (results[first] && this.preferredReceiptIdForm && unresolved.length > 0) {
-        await this.batchResolveReceipts(transactionIds, results, unresolved);
+        await this.batchResolveReceipts(transactionIds, results, unresolved, throttle);
         unresolved = unresolved.filter((index) => !results[index]);
       }
       if (unresolved.length > 0) {
-        await this.walkReceiptForms(transactionIds, results, unresolved);
+        await this.walkReceiptForms(transactionIds, results, unresolved, throttle);
       }
     }
     return results;
@@ -1012,18 +1028,19 @@ export class JumboClient {
   private async batchResolveReceipts(
     transactionIds: string[],
     results: Array<ReceiptDetails | null>,
-    positions: number[]
+    positions: number[],
+    throttle: boolean = false
   ): Promise<void> {
     const chunks: number[][] = [];
     for (let i = 0; i < positions.length; i += RECEIPT_BATCH_SIZE) {
       chunks.push(positions.slice(i, i + RECEIPT_BATCH_SIZE));
     }
     await mapWithConcurrency(chunks, RECEIPT_BATCH_CONCURRENCY, async (chunk) => {
-      await this.throttlePause();
       let resolved: Array<ReceiptDetails | null>;
       try {
         resolved = await this.fetchReceiptDetailsBatch(
-          chunk.map((index) => transactionIds[index])
+          chunk.map((index) => transactionIds[index]),
+          throttle
         );
       } catch {
         resolved = chunk.map(() => null);
@@ -1038,12 +1055,12 @@ export class JumboClient {
   private async walkReceiptForms(
     transactionIds: string[],
     results: Array<ReceiptDetails | null>,
-    positions: number[]
+    positions: number[],
+    throttle: boolean = false
   ): Promise<void> {
     await mapWithConcurrency(positions, RECEIPT_BATCH_CONCURRENCY, async (index) => {
-      await this.throttlePause();
       try {
-        results[index] = await this.getReceiptDetails(transactionIds[index]);
+        results[index] = await this.getReceiptDetails(transactionIds[index], { throttle });
       } catch {
         results[index] = null;
       }
@@ -1606,7 +1623,10 @@ export class JumboClient {
    * fields `SearchProductDetails` proves exist on `Product` (price, unit price,
    * promotions with validity + volume discounts) — nothing invented.
    */
-  private async searchProductForDigest(term: string): Promise<any | null> {
+  private async searchProductForDigest(
+    term: string,
+    throttle: boolean = false
+  ): Promise<any | null> {
     const q = `
     query PromoDigestSearch($input: ProductSearchInput!) {
       searchProducts(input: $input) {
@@ -1655,7 +1675,10 @@ export class JumboClient {
     const res = await this.executeGraphql<any>(
       q,
       { input: { searchType: "KEYWORD", searchTerms: term } },
-      "JUMBO_WEB-loyalty"
+      "JUMBO_WEB-loyalty",
+      true,
+      undefined,
+      throttle
     );
     let products = res?.searchProducts?.products;
     if (Array.isArray(products) && products.length > 0) {
@@ -1668,7 +1691,10 @@ export class JumboClient {
       const resFallback = await this.executeGraphql<any>(
         q,
         { input: { searchType: "KEYWORD", searchTerms: stripped } },
-        "JUMBO_WEB-loyalty"
+        "JUMBO_WEB-loyalty",
+        true,
+        undefined,
+        throttle
       );
       products = resFallback?.searchProducts?.products;
       if (Array.isArray(products) && products.length > 0) {
@@ -1839,7 +1865,8 @@ export class JumboClient {
     // ---- 2. count distinct basket terms across those receipts
     const counts = new Map<string, { display: string; n: number }>();
     const detailsList = await this.getReceiptDetailsMany(
-      receipts.map((r) => r.transaction_id).filter(Boolean)
+      receipts.map((r) => r.transaction_id).filter(Boolean),
+      true
     );
     for (const d of detailsList) {
       if (!d) continue;
@@ -1878,8 +1905,7 @@ export class JumboClient {
       async (f) => {
         let product: any = null;
         try {
-          await this.throttlePause();
-          product = await this.searchProductForDigest(f.display);
+          product = await this.searchProductForDigest(f.display, true);
         } catch {
           product = null;
         }

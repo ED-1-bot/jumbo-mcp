@@ -219,7 +219,9 @@ Jumbo's API cannot be cached at the HTTP layer, so this server keeps a
 request volume and speeds up repeat lookups. The promo digest, receipt search
 and statiegeld summary resolve uploaded receipts through aliased GraphQL
 batches (up to 20 receipts per request, 4 concurrent) instead of one request per
-receipt, and the digest caps its per-term product lookups at 40.
+receipt, and the digest caps its per-term product lookups at 40. The digest's
+120-200 ms spacing pause is applied to upstream requests only, so a digest that
+is answered from the cache does not sleep.
 
 **Scope:** in memory only, for the lifetime of the running MCP server process.
 Nothing is written to disk, no cache survives a restart, and entries are scoped
